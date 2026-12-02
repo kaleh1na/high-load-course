@@ -32,6 +32,9 @@ class PaymentExternalSystemAdapterImpl(
     private val registry: MeterRegistry,
     private val admissionBurst: Int? = null,
     private val callTimeout: Duration? = null,
+    private val maxAttempts: Int = 4,
+    private val retryInitialDelay: Duration = Duration.ofMillis(5),
+    private val retryMultiplier: Double = 2.0,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -40,7 +43,7 @@ class PaymentExternalSystemAdapterImpl(
         val emptyBody = RequestBody.create(null, ByteArray(0))
         val mapper = ObjectMapper().registerKotlinModule()
         private const val RESULT_RESERVE_MILLIS = 500L
-        private const val MAX_ATTEMPTS = 3
+        private val retryableErrorMessages = setOf("Temporary error")
     }
 
     private val serviceName = properties.serviceName
@@ -51,6 +54,7 @@ class PaymentExternalSystemAdapterImpl(
 
     init {
         require(callTimeout == null || callTimeout.toMillis() > 0)
+        require(maxAttempts > 0)
     }
 
     private val client = OkHttpClient.Builder()
@@ -69,15 +73,11 @@ class PaymentExternalSystemAdapterImpl(
         .tags("service", serviceName, "account", accountName)
         .publishPercentileHistogram()
         .register(registry)
-    private val retryCounters = if (callTimeout != null) {
-        (2..MAX_ATTEMPTS).associateWith { attempt ->
-            Counter.builder("payment_provider_retries")
-                .description("Repeat HTTP attempts to the payment provider after a timeout")
-                .tags("service", serviceName, "account", accountName, "attempt", attempt.toString())
-                .register(registry)
-        }
-    } else {
-        emptyMap()
+    private val retryCounters = (2..maxAttempts).associateWith { attempt ->
+        Counter.builder("payment_provider_retries")
+            .description("Repeat HTTP attempts to the payment provider after a temporary error or timeout")
+            .tags("service", serviceName, "account", accountName, "attempt", attempt.toString())
+            .register(registry)
     }
 
     override fun tryReservePayment(deadline: Long): PaymentReservation {
@@ -117,15 +117,7 @@ class PaymentExternalSystemAdapterImpl(
 
             awaitRatePermit(deadline)
             paymentLoadManager.processing {
-                val (responseCode, responseBody) = executeWithRetries(request, deadline)
-                val body = try {
-                    mapper.readValue(responseBody, ExternalSysResponse::class.java)
-                } catch (e: Exception) {
-                    logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: $responseCode, reason: $responseBody")
-                    ExternalSysResponse(transactionId.toString(), paymentId.toString(),false, e.message)
-                }
-
-                logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
+                val body = executeWithRetries(request, deadline, transactionId, paymentId)
 
                 // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
                 // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
@@ -155,24 +147,47 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
-    private fun remainingHttpMillis(deadline: Long): Long = deadline - now() - RESULT_RESERVE_MILLIS
+    private fun remainingHttpMillis(deadline: Long): Long =
+        deadline - now() - if (callTimeout != null) RESULT_RESERVE_MILLIS else 0L
 
     private fun awaitRatePermit(deadline: Long, minimumMillis: Long = 1L) {
-        if (!rateLimiter.tickBlocking { callTimeout == null || remainingHttpMillis(deadline) >= minimumMillis }) {
+        if (!rateLimiter.tickBlocking { remainingHttpMillis(deadline) >= minimumMillis }) {
             throw SocketTimeoutException("Payment deadline reached while waiting for rate limit")
         }
     }
 
-    private fun executeWithRetries(request: Request, deadline: Long): Pair<Int, String?> {
-        for (attempt in 1 until MAX_ATTEMPTS) {
+    private fun executeWithRetries(
+        request: Request,
+        deadline: Long,
+        transactionId: UUID,
+        paymentId: UUID,
+    ): ExternalSysResponse {
+        var attempt = 1
+        var retryDelayMillis = retryInitialDelay.toMillis()
+        while (true) {
+            var minimumMillis = 1L
             try {
-                return executeAttempt(request, deadline, attempt)
+                val (responseCode, responseBody) = executeAttempt(request, deadline, attempt)
+                val body = try {
+                    mapper.readValue(responseBody, ExternalSysResponse::class.java)
+                } catch (e: Exception) {
+                    logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: $responseCode, reason: $responseBody")
+                    ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, e.message)
+                }
+
+                logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
+                if (body.result) return body
+                if (attempt >= maxAttempts || !isRetryable(responseCode, body)) return body
+                if (retryDelayMillis >= remainingHttpMillis(deadline)) return body
+                if (retryDelayMillis > 0) Thread.sleep(retryDelayMillis)
+                retryDelayMillis = (retryDelayMillis * retryMultiplier).toLong()
             } catch (e: InterruptedIOException) {
-                if (callTimeout == null || !e.isRequestTimeout()) throw e
-                awaitRatePermit(deadline, requestAverageProcessingTime.toMillis().coerceAtLeast(1L))
+                if (callTimeout == null || !e.isRequestTimeout() || attempt >= maxAttempts) throw e
+                minimumMillis = requestAverageProcessingTime.toMillis().coerceAtLeast(1L)
             }
+            awaitRatePermit(deadline, minimumMillis)
+            attempt++
         }
-        return executeAttempt(request, deadline, MAX_ATTEMPTS)
     }
 
     private fun executeAttempt(
@@ -181,12 +196,10 @@ class PaymentExternalSystemAdapterImpl(
         attempt: Int,
     ): Pair<Int, String?> {
         val call = client.newCall(request)
-        if (callTimeout != null) {
-            val remainingMillis = remainingHttpMillis(deadline)
-            val timeoutMillis = if (attempt == MAX_ATTEMPTS) remainingMillis else minOf(callTimeout.toMillis(), remainingMillis)
-            if (timeoutMillis <= 0) throw SocketTimeoutException("Payment deadline reached")
-            call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
-        }
+        val remainingMillis = remainingHttpMillis(deadline)
+        val timeoutMillis = if (callTimeout != null && attempt < maxAttempts) minOf(callTimeout.toMillis(), remainingMillis) else remainingMillis
+        if (timeoutMillis <= 0) throw SocketTimeoutException("Payment deadline reached")
+        call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
         retryCounters[attempt]?.increment()
         val sample = Timer.start(registry)
         try {
@@ -197,6 +210,9 @@ class PaymentExternalSystemAdapterImpl(
             sample.stop(requestDuration)
         }
     }
+
+    private fun isRetryable(responseCode: Int, body: ExternalSysResponse): Boolean =
+        responseCode == 200 && !body.result && body.message in retryableErrorMessages
 
     private fun Throwable.isRequestTimeout(): Boolean =
         this is SocketTimeoutException || (this is InterruptedIOException && message == "timeout")
