@@ -2238,7 +2238,7 @@
             "type": "prometheus",
             "uid": "PBFA97CFB590B2093"
           },
-          "description": "Repeat HTTP calls started after a timeout in the last minute. Attempt 2 is the first retry and attempt 3 is the second retry.",
+          "description": "Repeat HTTP calls started after a temporary error or timeout in the last minute, grouped by account and attempt number. Attempt 2 is the first retry.",
           "fieldConfig": {
             "defaults": {
               "unit": "short",

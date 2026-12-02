@@ -58,6 +58,9 @@ class PaymentAccountsConfig {
         val callTimeouts = Binder.get(environment)
             .bind("payment.call-timeout", Bindable.mapOf(String::class.java, Duration::class.java))
             .orElse(emptyMap())
+        val maxAttempts = environment.getProperty("payment.retry.max-attempts", Int::class.javaObjectType, 4)
+        val retryInitialDelay = environment.getProperty("payment.retry.initial-delay", Duration::class.java, Duration.ofMillis(5))
+        val retryMultiplier = environment.getProperty("payment.retry.multiplier", Double::class.javaObjectType, 2.0)
         val request = HttpRequest.newBuilder()
             .uri(URI("http://${paymentProviderHostPort}/external/accounts?serviceName=$serviceName&token=$token"))
             .GET()
@@ -86,7 +89,10 @@ class PaymentAccountsConfig {
                     workerCount,
                     registry,
                     admissionBurst = admissionBursts[it.accountName],
-                    callTimeout = callTimeouts[it.accountName]
+                    callTimeout = callTimeouts[it.accountName],
+                    maxAttempts = environment.getProperty("payment.retry.accounts.${it.accountName}.max-attempts", Int::class.javaObjectType, maxAttempts),
+                    retryInitialDelay = retryInitialDelay,
+                    retryMultiplier = retryMultiplier
                 )
             }
     }
