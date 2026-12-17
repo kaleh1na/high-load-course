@@ -2,6 +2,7 @@ package ru.quipy.payments.logic
 
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.CompletionStage
 import java.util.concurrent.RejectedExecutionException
 
 interface PaymentService {
@@ -10,7 +11,7 @@ interface PaymentService {
     /**
      * Submit payment request to some external service.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long): CompletionStage<Unit>
 }
 
 /**
@@ -22,7 +23,7 @@ interface PaymentService {
 interface PaymentExternalSystemAdapter {
     fun tryReservePayment(deadline: Long): PaymentReservation
 
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long): CompletionStage<Unit>
 
     fun name(): String
 

@@ -20,7 +20,8 @@ import java.util.concurrent.TimeUnit
 @Service
 class OrderPayer(
     @Value("\${payment.worker-count}") workerCount: Int,
-    @Value("\${payment.queue-capacity}") queueCapacity: Int
+    @Value("\${payment.queue-capacity}") queueCapacity: Int,
+    private val stageMetrics: PaymentStageMetrics? = null
 ) {
 
     companion object {
@@ -53,20 +54,24 @@ class OrderPayer(
         try {
             orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
             statusChanged = true
+            val stage = stageMetrics?.creation
+            val queuedAt = if (stage != null) System.nanoTime() else 0L
             paymentExecutor.submit {
                 try {
-                    val createdEvent = paymentESService.create {
-                        it.create(
-                            paymentId,
-                            order.id,
-                            order.price
-                        )
+                    val createPayment = {
+                        paymentESService.create { it.create(paymentId, order.id, order.price) }
                     }
+                    val createdEvent = if (stage == null) createPayment() else stage.measure(queuedAt, createPayment)
                     logger.trace("Payment ${createdEvent.paymentId} for order ${order.id} created.")
 
                     paymentService.submitPaymentRequest(paymentId, order.price, createdAt, deadline)
-                } finally {
+                        .whenComplete { _, failure ->
+                            reservation.close()
+                            if (failure != null) logger.error("Payment $paymentId failed", failure)
+                        }
+                } catch (failure: Throwable) {
                     reservation.close()
+                    throw failure
                 }
             }
         } catch (e: Throwable) {

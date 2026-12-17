@@ -47,8 +47,11 @@ class PaymentAccountsConfig {
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         registry: MeterRegistry,
         environment: Environment,
-        @Value("\${payment.worker-count}") workerCount: Int
+        @Value("\${payment.worker-count}") workerCount: Int,
+        stageMetrics: PaymentStageMetrics? = null
     ): List<PaymentExternalSystemAdapter> {
+        val asyncAccounts = environment.getProperty("payment.async-accounts", "")
+            .split(',').map(String::trim).toSet()
         val accountsP99 = Binder.get(environment)
             .bind("payment.accounts-p99", Bindable.mapOf(String::class.java, Duration::class.java))
             .orElse(emptyMap())
@@ -92,7 +95,9 @@ class PaymentAccountsConfig {
                     callTimeout = callTimeouts[it.accountName],
                     maxAttempts = environment.getProperty("payment.retry.accounts.${it.accountName}.max-attempts", Int::class.javaObjectType, maxAttempts),
                     retryInitialDelay = retryInitialDelay,
-                    retryMultiplier = retryMultiplier
+                    retryMultiplier = retryMultiplier,
+                    asyncClient = javaClient.takeIf { _ -> it.accountName in asyncAccounts },
+                    stageMetrics = stageMetrics
                 )
             }
     }

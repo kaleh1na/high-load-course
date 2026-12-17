@@ -20,6 +20,7 @@ class PaymentLoadManager(
     private var pending = 0
     private var processing = 0
     private val processingBudgetMillis = processingP99.toMillis().toDouble()
+
     private val throughput = minOf(
         properties.rateLimitPerSec.toDouble(),
         minOf(properties.parallelRequests, workerCount) * MILLIS_PER_SECOND / processingBudgetMillis
@@ -29,10 +30,10 @@ class PaymentLoadManager(
     fun tryReserve(deadline: Long): PaymentReservation? = synchronized(lock) {
         val waiting = pending - processing
         val remainingMillis = deadline.toDouble() - clock.millis()
-        val maxWaitingPayments = floor(
+        val deadlineCapacity = floor(
             throughput * (remainingMillis - processingBudgetMillis) / MILLIS_PER_SECOND
         ).toInt()
-        if (waiting >= maxWaitingPayments) {
+        if (waiting >= deadlineCapacity) {
             return@synchronized null
         }
         pending++
@@ -44,13 +45,13 @@ class PaymentLoadManager(
         }
     }
 
-    fun <T> processing(action: () -> T): T {
+    fun <T> processing(action: () -> T): T = startProcessing().use { action() }
+
+    fun startProcessing(): AutoCloseable {
         synchronized(lock) {
             processing++
         }
-        try {
-            return action()
-        } finally {
+        return AutoCloseable {
             synchronized(lock) {
                 processing--
             }

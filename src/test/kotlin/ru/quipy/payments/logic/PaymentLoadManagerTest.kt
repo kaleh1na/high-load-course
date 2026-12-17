@@ -92,6 +92,17 @@ class PaymentLoadManagerTest {
     }
 
     @Test
+    fun `async waiting capacity is determined by the deadline`() {
+        val asyncAccount = account.copy(parallelRequests = 20_000, rateLimitPerSec = 1100)
+        val manager = PaymentLoadManager(asyncAccount, Duration.ofSeconds(10), 20_000, clock)
+        val reservations = (1..44_000).map { manager.tryReserve(150_000)!! }
+        assertNull(manager.tryReserve(150_000))
+        reservations.forEach { it.close() }
+        assertNull(manager.tryReserve(110_000))
+        manager.tryReserve(150_000)!!.close()
+    }
+
+    @Test
     fun `provider processing is excluded from waiting count and exception restores it`() {
         val paymentLoadManager = PaymentLoadManager(account, Duration.ofSeconds(10), 16, clock)
         val first = paymentLoadManager.tryReserve(160_000)!!
