@@ -14,9 +14,61 @@ import ru.quipy.payments.api.PaymentAggregate
 import java.net.InetSocketAddress
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class PaymentProviderMetricsTest {
+    @Test
+    fun `retries two timed out calls with the same transaction`() {
+        val registry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
+        val events = mock(EventSourcingService::class.java) { null }
+            as EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
+        val requests = ConcurrentLinkedQueue<String>()
+        val lastAttemptArrived = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(3)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/external/process") { exchange ->
+            exchange.use {
+                requests.add(exchange.requestURI.query)
+                if (requests.size < 3) {
+                    lastAttemptArrived.await(5, TimeUnit.SECONDS)
+                } else {
+                    lastAttemptArrived.countDown()
+                    val body = """{"transactionId":"tx","paymentId":"payment","result":true,"message":null}""".toByteArray()
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.write(body)
+                }
+            }
+        }
+        server.start()
+        try {
+            val adapter = PaymentExternalSystemAdapterImpl(
+                PaymentAccountProperties("test", "acc-7", 50, 8, 30, Duration.ofMillis(1200), true),
+                events, "127.0.0.1:${server.address.port}", "test", Duration.ofMillis(1200), 16, registry,
+                callTimeout = Duration.ofMillis(500)
+            )
+
+            adapter.performPaymentAsync(UUID.randomUUID(), 30, now(), now() + 6000)
+
+            assertEquals(3, requests.size)
+            assertEquals(1, requests.toSet().size)
+            assertEquals(3L, registry.get("payment_provider_request_duration").timer().count())
+            for (attempt in 2..3) {
+                val counter = registry.get("payment_provider_retries").tag("attempt", attempt.toString()).counter()
+                assertEquals(1.0, counter.count())
+            }
+            assertTrue(registry.scrape().contains("payment_provider_retries_total{"))
+        } finally {
+            lastAttemptArrived.countDown()
+            server.stop(0)
+            executor.shutdownNow()
+            registry.close()
+        }
+    }
+
     @Test
     fun `histogram records HTTP and body reading per account but not database updates`() {
         val clock = MockClock()

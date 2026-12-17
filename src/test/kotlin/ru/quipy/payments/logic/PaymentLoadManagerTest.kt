@@ -92,6 +92,21 @@ class PaymentLoadManagerTest {
     }
 
     @Test
+    fun `configured waiting capacity applies before execution and respects the deadline`() {
+        val manager = PaymentLoadManager(account, Duration.ofSeconds(10), 16, clock, waitingCapacity = 1)
+        assertNull(manager.tryReserve(110_000))
+        manager.tryReserve(160_000)!!.use {
+            assertNull(manager.tryReserve(160_000))
+            manager.processing {
+                manager.tryReserve(160_000)!!.use {
+                    assertNull(manager.tryReserve(160_000))
+                }
+            }
+        }
+        manager.tryReserve(160_000)!!.close()
+    }
+
+    @Test
     fun `provider processing is excluded from waiting count and exception restores it`() {
         val paymentLoadManager = PaymentLoadManager(account, Duration.ofSeconds(10), 16, clock)
         val first = paymentLoadManager.tryReserve(160_000)!!
