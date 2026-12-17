@@ -52,9 +52,6 @@ class PaymentAccountsConfig {
     ): List<PaymentExternalSystemAdapter> {
         val asyncAccounts = environment.getProperty("payment.async-accounts", "")
             .split(',').map(String::trim).toSet()
-        val asyncWaitingCapacity = environment.getProperty(
-            "payment.async-waiting-capacity", Int::class.javaObjectType, 2000
-        )
         val accountsP99 = Binder.get(environment)
             .bind("payment.accounts-p99", Bindable.mapOf(String::class.java, Duration::class.java))
             .orElse(emptyMap())
@@ -100,7 +97,6 @@ class PaymentAccountsConfig {
                     retryInitialDelay = retryInitialDelay,
                     retryMultiplier = retryMultiplier,
                     asyncClient = javaClient.takeIf { _ -> it.accountName in asyncAccounts },
-                    asyncWaitingCapacity = asyncWaitingCapacity,
                     stageMetrics = stageMetrics
                 )
             }

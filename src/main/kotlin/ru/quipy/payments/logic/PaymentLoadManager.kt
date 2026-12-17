@@ -10,8 +10,7 @@ class PaymentLoadManager(
     properties: PaymentAccountProperties,
     processingP99: Duration,
     workerCount: Int,
-    private val clock: Clock = Clock.systemUTC(),
-    private val waitingCapacity: Int = Int.MAX_VALUE
+    private val clock: Clock = Clock.systemUTC()
 ) {
     private companion object {
         const val MILLIS_PER_SECOND = 1000.0
@@ -21,9 +20,6 @@ class PaymentLoadManager(
     private var pending = 0
     private var processing = 0
     private val processingBudgetMillis = processingP99.toMillis().toDouble()
-    init {
-        require(waitingCapacity > 0)
-    }
 
     private val throughput = minOf(
         properties.rateLimitPerSec.toDouble(),
@@ -37,7 +33,7 @@ class PaymentLoadManager(
         val deadlineCapacity = floor(
             throughput * (remainingMillis - processingBudgetMillis) / MILLIS_PER_SECOND
         ).toInt()
-        if (waiting >= minOf(waitingCapacity, deadlineCapacity)) {
+        if (waiting >= deadlineCapacity) {
             return@synchronized null
         }
         pending++

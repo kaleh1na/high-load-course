@@ -92,18 +92,14 @@ class PaymentLoadManagerTest {
     }
 
     @Test
-    fun `configured waiting capacity applies before execution and respects the deadline`() {
-        val manager = PaymentLoadManager(account, Duration.ofSeconds(10), 16, clock, waitingCapacity = 1)
+    fun `async waiting capacity is determined by the deadline`() {
+        val asyncAccount = account.copy(parallelRequests = 20_000, rateLimitPerSec = 1100)
+        val manager = PaymentLoadManager(asyncAccount, Duration.ofSeconds(10), 20_000, clock)
+        val reservations = (1..44_000).map { manager.tryReserve(150_000)!! }
+        assertNull(manager.tryReserve(150_000))
+        reservations.forEach { it.close() }
         assertNull(manager.tryReserve(110_000))
-        manager.tryReserve(160_000)!!.use {
-            assertNull(manager.tryReserve(160_000))
-            manager.processing {
-                manager.tryReserve(160_000)!!.use {
-                    assertNull(manager.tryReserve(160_000))
-                }
-            }
-        }
-        manager.tryReserve(160_000)!!.close()
+        manager.tryReserve(150_000)!!.close()
     }
 
     @Test

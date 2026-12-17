@@ -53,7 +53,6 @@ class PaymentExternalSystemAdapterImpl(
     private val retryInitialDelay: Duration = Duration.ofMillis(5),
     private val retryMultiplier: Double = 2.0,
     private val asyncClient: HttpClient? = null,
-    asyncWaitingCapacity: Int = Int.MAX_VALUE,
     private val stageMetrics: PaymentStageMetrics? = null,
 ) : PaymentExternalSystemAdapter {
 
@@ -86,8 +85,7 @@ class PaymentExternalSystemAdapterImpl(
     private val eventStoreDispatcher = asyncClient?.let { Dispatchers.IO.limitedParallelism(workerCount) }
     private val asyncScope = asyncClient?.let { CoroutineScope(Dispatchers.Default) }
     private val paymentLoadManager = PaymentLoadManager(
-        properties, processingP99, if (asyncClient == null) workerCount else parallelRequests,
-        waitingCapacity = if (asyncClient == null) Int.MAX_VALUE else asyncWaitingCapacity
+        properties, processingP99, if (asyncClient == null) workerCount else parallelRequests
     )
     // Keep the short-deadline burst; bank extra permits only for time beyond this reserve.
     private val admissionReserveMillis = maxOf(2_500L, processingP99.toMillis())
